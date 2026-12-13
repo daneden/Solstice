@@ -26,67 +26,120 @@ enum NotificationManager {
 	@AppStorage(Preferences.sadPreference) static var sadPreference
 	@AppStorage(Preferences.customNotificationLocationUUID) static var customNotificationLocationUUID
 
-	static var backgroundTaskIdentifier = Constants.backgroundTaskIdentifier
+	static let backgroundTaskIdentifier = Constants.backgroundTaskIdentifier
+
+	@MainActor private static var refreshTask: Task<Void, Never>?
 
 	static func requestAuthorization() async -> Bool? {
 		return try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
 	}
 
-	static func clearScheduledNotifications() async {
-		return UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+	/// Serialize changes to the notification queue. A superseded refresh can skip
+	/// its turn, but once a refresh starts changing requests it finishes first.
+	@MainActor
+	static func scheduleNotifications(location: CLLocation? = nil) async {
+		guard !ScreenshotLaunch.isCapturing else { return }
+
+		let previousTask = refreshTask
+		previousTask?.cancel()
+		let task = Task {
+			await previousTask?.value
+			guard !Task.isCancelled else { return }
+			await refreshNotifications(location: location)
+		}
+		refreshTask = task
+		await task.value
 	}
 
-	/// Schedules notifications for the next 64 days
-	/// - Parameter location: Optional location to use. If nil, will attempt to fetch current location.
-	static func scheduleNotifications(location existingLocation: CLLocation? = nil) async {
-		await clearScheduledNotifications()
-
-		guard notificationsEnabled else { return }
-
-		var location: CLLocation?
-		var timeZone = localTimeZone
-
-		// Check for custom notification location first
-		if let customNotificationLocationUUID {
-			let request = NSFetchRequest<SavedLocation>(entityName: "SavedLocation")
-			request.fetchLimit = 1
-			request.predicate = NSPredicate(format: "uuid LIKE %@", customNotificationLocationUUID)
-			let context = PersistenceController.shared.container.viewContext
-			let objects = try? context.fetch(request)
-
-			if let latitude = objects?.first?.latitude,
-			   let longitude = objects?.first?.longitude,
-			   let objectTimeZone = objects?.first?.timeZone
-			{
-				location = CLLocation(latitude: latitude, longitude: longitude)
-				timeZone = objectTimeZone
-			}
-		} else if let existingLocation {
-			// Use the provided location
-			location = existingLocation
-		} else {
-			// Fetch current location using async API
-			do {
-				location = try await CurrentLocation.fetchCurrentLocation()
-			} catch {
-				print("Could not fetch location: \(error.localizedDescription)")
-				return
-			}
+	@MainActor
+	private static func refreshNotifications(location existingLocation: CLLocation?) async {
+		let center = UNUserNotificationCenter.current()
+		let pending = await center.pendingNotificationRequests().filter {
+			$0.identifier.hasPrefix(Constants.notificationIdentifierPrefix)
 		}
 
-		guard let location else {
-			print("Could not retrieve location for notification scheduling")
+		guard notificationsEnabled else {
+			center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier))
+			#if os(iOS) && !WIDGET_EXTENSION
+				BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: backgroundTaskIdentifier)
+			#endif
 			return
 		}
 
+		let settings = await center.notificationSettings()
+		guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+
+		#if os(iOS) && !WIDGET_EXTENSION
+			scheduleBackgroundTask()
+		#endif
+
+		// A temporary location failure must leave the existing schedule intact.
+		guard let (location, timeZone) = notificationLocation(current: existingLocation) else {
+			return
+		}
+
+		let requests = notificationRequests(from: .now, location: location, timeZone: timeZone)
+		let identifiers = Set(requests.map(\.identifier))
+		let obsolete = pending.map(\.identifier).filter { !identifiers.contains($0) }
+		center.removePendingNotificationRequests(withIdentifiers: obsolete)
+
+		let existing = Dictionary(uniqueKeysWithValues: pending.map { ($0.identifier, $0) })
+		for request in requests {
+			if let previous = existing[request.identifier],
+			   previous.content.title == request.content.title,
+			   previous.content.body == request.content.body,
+			   (previous.trigger as? UNCalendarNotificationTrigger)?.dateComponents
+			   == (request.trigger as? UNCalendarNotificationTrigger)?.dateComponents
+			{
+				continue
+			}
+
+			do {
+				try await center.add(request)
+			} catch {
+				print("Could not schedule notification: \(error.localizedDescription)")
+			}
+		}
+	}
+
+	@MainActor
+	private static func notificationLocation(current: CLLocation?) -> (CLLocation, TimeZone)? {
+		if let customNotificationLocationUUID {
+			guard let uuid = UUID(uuidString: customNotificationLocationUUID) else { return nil }
+			let request = SavedLocation.fetchRequest()
+			request.fetchLimit = 1
+			request.predicate = NSPredicate(format: "uuid == %@", uuid as CVarArg)
+
+			let context = PersistenceController.shared.container.viewContext
+			guard let savedLocation = try? context.fetch(request).first else { return nil }
+			return (CLLocation(latitude: savedLocation.latitude, longitude: savedLocation.longitude), savedLocation.timeZone)
+		}
+
+		if let current { return (current, localTimeZone) }
+
+		#if os(iOS) && !WIDGET_EXTENSION
+			// A background refresh cannot depend on a new location fix.
+			let authorization = CLLocationManager().authorizationStatus
+			guard authorization == .authorizedAlways || authorization == .authorizedWhenInUse,
+			      let cached = LocationAppGroupCache.read()?.location
+			else { return nil }
+			return (CLLocation(latitude: cached.latitude, longitude: cached.longitude), localTimeZone)
+		#else
+			return nil
+		#endif
+	}
+
+	static func notificationRequests(from now: Date, location: CLLocation, timeZone: TimeZone) -> [UNNotificationRequest] {
+		var requests: [UNNotificationRequest] = []
 		for i in 0 ... 63 {
-			let date = calendar.date(byAdding: .day, value: i, to: Date()) ?? .now
+			let date = calendar.date(byAdding: .day, value: i, to: now) ?? now
 
 			guard let solar = NTSolar(for: date, coordinate: location.coordinate, timeZone: timeZone) else {
 				continue
 			}
 
 			let notificationDate = getNextNotificationDate(after: date, with: solar)
+			guard notificationDate > now else { continue }
 
 			// No content means this day is suppressed (see `SADPreference`); the days
 			// after it, and the background refresh below, still need scheduling.
@@ -101,31 +154,22 @@ enum NotificationManager {
 			// The day and month are read from one calendar, so the trigger has to be told to
 			// match them in that same calendar. Left unset, nothing here pins how
 			// UNCalendarNotificationTrigger interprets them.
-			var components = calendar.dateComponents([.hour, .minute, .day, .month], from: notificationDate)
+			var components = calendar.dateComponents([.era, .year, .month, .day, .hour, .minute, .second], from: notificationDate)
 			components.calendar = calendar
 			components.timeZone = .autoupdatingCurrent
 
 			let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
 			let request = UNNotificationRequest(identifier: "\(Constants.notificationIdentifierPrefix)\(notificationDate.ISO8601Format())", content: content, trigger: trigger)
-
-			do {
-				try await UNUserNotificationCenter.current().add(request)
-			} catch {
-				print(error)
-			}
+			requests.append(request)
 		}
-
-		#if os(iOS) && !WIDGET_EXTENSION
-			scheduleBackgroundTask()
-		#endif
+		return requests
 	}
 
 	// MARK: Background Task Management
 
 	#if os(iOS) && !WIDGET_EXTENSION
 		/// Schedules the next background app refresh task
-		/// This should be called after scheduling notifications to ensure periodic refresh
-		static func scheduleBackgroundTask() {
+		private static func scheduleBackgroundTask() {
 			let request = BGAppRefreshTaskRequest(identifier: backgroundTaskIdentifier)
 
 			// Schedule to run after at least 1 day to catch location changes sooner
@@ -137,8 +181,7 @@ enum NotificationManager {
 			} catch let error as BGTaskScheduler.Error {
 				switch error.code {
 				case .unavailable:
-					// This is expected in the simulator or when the app is in the foreground
-					print("Background task scheduling unavailable (expected in simulator)")
+					print("Background refresh unavailable (disabled or running in the simulator)")
 				case .tooManyPendingTaskRequests:
 					print("Too many pending background task requests")
 				case .notPermitted:

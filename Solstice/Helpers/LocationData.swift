@@ -31,11 +31,12 @@ enum LocationAppGroupCache {
 	static func read() -> CachedData? {
 		guard let defaults else { return nil }
 
-		let latitude = defaults.double(forKey: "cachedLatitude")
-		let longitude = defaults.double(forKey: "cachedLongitude")
 		let timestamp = defaults.double(forKey: "cachedLocationTimestamp")
 
-		guard latitude != 0, longitude != 0, timestamp > 0 else { return nil }
+		guard let latitude = defaults.object(forKey: "cachedLatitude") as? Double,
+		      let longitude = defaults.object(forKey: "cachedLongitude") as? Double,
+		      timestamp > 0
+		else { return nil }
 
 		// Return location data even if placemark fields are nil
 		// Widget will trigger geocoding if timeZoneIdentifier is missing

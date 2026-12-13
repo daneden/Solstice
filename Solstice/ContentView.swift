@@ -121,10 +121,6 @@ struct ContentView: View {
 			.capturingScreenshots()
 			.task(id: scenePhase) {
 				switch scenePhase {
-				#if !os(watchOS)
-					case .background:
-						await NotificationManager.scheduleNotifications(location: currentLocation.location)
-				#endif
 				case .active:
 					// A suspended app misses the TimeMachine's minutely reference-date ticks;
 					// waking after hours would otherwise show the pre-sleep sky and sun position
@@ -136,6 +132,7 @@ struct ContentView: View {
 					// its system dialog steals focus and hides the app window from the test runner.
 					if !ScreenshotLaunch.isCapturing {
 						currentLocation.requestLocation()
+						await NotificationManager.scheduleNotifications(location: currentLocation.location)
 					}
 				default:
 					return

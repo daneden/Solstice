@@ -59,6 +59,26 @@ struct NotificationSettings: View {
 		}
 	}
 
+	private struct ScheduleSettings: Equatable {
+		let locationID: String?
+		let type: Preferences.NotificationSettings.ScheduleType
+		let time: DateComponents
+		let offset: TimeInterval
+		let contentOptions: [Bool]
+		let sadPreference: Preferences.SADPreference
+	}
+
+	private var scheduleSettings: ScheduleSettings {
+		ScheduleSettings(
+			locationID: customNotificationLocationUUID,
+			type: scheduleType,
+			time: notificationDateComponents,
+			offset: notificationOffset,
+			contentOptions: notificationFragments.map { $0.value.wrappedValue },
+			sadPreference: sadPreference
+		)
+	}
+
 	var body: some View {
 		Form {
 			enableSection
@@ -66,6 +86,10 @@ struct NotificationSettings: View {
 		}
 		.navigationTitle("Notifications")
 		.formStyle(.grouped)
+		.task(id: scheduleSettings) {
+			guard notificationsEnabled else { return }
+			await NotificationManager.scheduleNotifications(location: currentLocation.location)
+		}
 	}
 
 	private var enableSection: some View {
@@ -74,9 +98,15 @@ struct NotificationSettings: View {
 				.task(id: notificationsEnabled) {
 					// Skip the system permission prompt during screenshot capture so the
 					// toggle stays on and the settings render in their enabled state.
-					if notificationsEnabled == true, !ScreenshotLaunch.isCapturing {
-						notificationsEnabled = await NotificationManager.requestAuthorization() ?? false
+					guard !ScreenshotLaunch.isCapturing else { return }
+					if notificationsEnabled {
+						let granted = await NotificationManager.requestAuthorization()
+						guard !Task.isCancelled, notificationsEnabled else { return }
+						if granted == false {
+							notificationsEnabled = false
+						}
 					}
+					await NotificationManager.scheduleNotifications(location: currentLocation.location)
 				}
 		}
 	}
