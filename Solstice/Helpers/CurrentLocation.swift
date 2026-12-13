@@ -22,8 +22,8 @@ class CurrentLocation: NSObject, CLLocationManagerDelegate {
 		didSet {
 			Task {
 				await processLocation(location)
-				await NotificationManager.scheduleNotifications(location: location)
 				cacheLocationToAppGroup(location)
+				await NotificationManager.scheduleNotifications(location: location)
 			}
 		}
 	}
@@ -87,18 +87,6 @@ class CurrentLocation: NSObject, CLLocationManagerDelegate {
 			}
 			liveUpdatesTask = nil
 		}
-	}
-
-	/// Fetches a single location update and returns it
-	/// Useful for background tasks where we need to await a location
-	static func fetchCurrentLocation() async throws -> CLLocation {
-		let updates = CLLocationUpdate.liveUpdates()
-		for try await update in updates {
-			if let location = update.location {
-				return location
-			}
-		}
-		throw CLError(.locationUnknown)
 	}
 }
 
