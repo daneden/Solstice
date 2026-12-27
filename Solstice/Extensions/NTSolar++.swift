@@ -158,17 +158,11 @@ extension NTSolar {
 			return sunrise.distance(to: sunset)
 		}
 
-		guard coordinate.insidePolarCircle else {
-			return safeSunrise.distance(to: safeSunset)
-		}
-
-		let month = calendar.component(.month, from: date)
-
-		switch month {
-		case 1 ... 3, 10 ... 12:
-			return coordinate.insideArcticCircle ? 0 : TimeInterval.twentyFourHours
-		default:
-			return coordinate.insideArcticCircle ? TimeInterval.twentyFourHours : 0
+		switch sunriseCode {
+		case .SunAlwaysAbove:
+			return .twentyFourHours
+		case .SunAlwaysBelow, .RiseAndSet:
+			return 0
 		}
 	}
 }

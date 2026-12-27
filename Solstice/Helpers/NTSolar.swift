@@ -41,6 +41,9 @@ struct NTSolar {
 	let astronomicalSunset: Date?
 	let solarNoon: Date?
 
+	/// Whether the sun rises and sets on this day, or stays above or below the horizon throughout.
+	let sunriseCode: ReturnCode
+
 	/// Initialize solar calculations for a given date, coordinate, and time zone.
 	///
 	/// - Parameters:
@@ -93,6 +96,8 @@ struct NTSolar {
 		                                                 day: day,
 		                                                 lon: coordinate.longitude,
 		                                                 lat: coordinate.latitude)
+
+		sunriseCode = sunriseSet.code
 
 		sunrise = NTSolar.dateFromUTCHours(sunriseSet.trise,
 		                                   year: year,
